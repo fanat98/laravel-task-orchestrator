@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace Malsa\TaskOrchestrator\Console\Commands;
 
+use DateTimeInterface;
 use Illuminate\Console\Command;
+use Illuminate\Support\Carbon;
 use Malsa\TaskOrchestrator\Domain\Enums\TaskRunStatus;
 use Malsa\TaskOrchestrator\Models\TaskRunRecord;
 use Malsa\TaskOrchestrator\Support\TaskOrchestratorManager;
@@ -42,13 +44,13 @@ final class RecoverStaleTaskRunsCommand extends Command
 
             $isStale = $deadline !== null && $deadline->lessThanOrEqualTo($now);
 
-            if (! $isStale) {
+            if (! $isStale || ($globalOverrideMinutes === null && $this->waitingForWorker($run, $now))) {
                 continue;
             }
 
             $minutes = max((int) ceil($timeoutSeconds / 60), 1);
 
-            $run->update([
+            $updated = TaskRunRecord::query()->whereKey($run->id)->where('status', $run->status)->update([
                 'status' => TaskRunStatus::Failed->value,
                 'failure_message' => sprintf(
                     'Run was automatically marked as failed because it remained in status [%s] for more than %d minutes.',
@@ -57,6 +59,10 @@ final class RecoverStaleTaskRunsCommand extends Command
                 ),
                 'finished_at' => now(),
             ]);
+
+            if (! $updated) {
+                continue;
+            }
 
             $this->warn(sprintf(
                 'Recovered stale run [%s] for task [%s] using timeout [%d minutes].',
@@ -79,6 +85,13 @@ final class RecoverStaleTaskRunsCommand extends Command
         return self::SUCCESS;
     }
 
+    private function waitingForWorker(TaskRunRecord $run, DateTimeInterface $now): bool
+    {
+        return $run->status === TaskRunStatus::Queued->value
+            && $run->queue !== null
+            && TaskRunRecord::hasRunningTask($run->queue, $run->queue_connection, $now);
+    }
+
     private function resolveTimeoutSeconds(TaskRunRecord $run, mixed $globalOverrideMinutes, int $defaultMinutes): int
     {
         if ($globalOverrideMinutes !== null) {
@@ -94,7 +107,7 @@ final class RecoverStaleTaskRunsCommand extends Command
         return max((int) (($task?->timeoutMinutes ?? $defaultMinutes) * 60), 60);
     }
 
-    private function resolveDeadline(TaskRunRecord $run, int $timeoutSeconds, bool $hasGlobalOverride): ?\Illuminate\Support\Carbon
+    private function resolveDeadline(TaskRunRecord $run, int $timeoutSeconds, bool $hasGlobalOverride): ?Carbon
     {
         if (! $hasGlobalOverride && $run->timeout_at !== null) {
             return $run->timeout_at;

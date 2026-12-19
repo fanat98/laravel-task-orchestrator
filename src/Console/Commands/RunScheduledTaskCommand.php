@@ -4,14 +4,16 @@ declare(strict_types=1);
 
 namespace Malsa\TaskOrchestrator\Console\Commands;
 
-use Carbon\Carbon;
 use Illuminate\Console\Command;
-use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use Malsa\TaskOrchestrator\Actions\StartTaskChainAction;
 use Malsa\TaskOrchestrator\Domain\Enums\TaskRunStatus;
 use Malsa\TaskOrchestrator\Models\TaskRunRecord;
+use Malsa\TaskOrchestrator\Support\QueueWorkerHealth;
+use Malsa\TaskOrchestrator\Support\TaskDependencyResolver;
 use Malsa\TaskOrchestrator\Support\TaskOrchestratorManager;
+use Malsa\TaskOrchestrator\Support\WorkerQueue;
 use Throwable;
 
 final class RunScheduledTaskCommand extends Command
@@ -23,6 +25,8 @@ final class RunScheduledTaskCommand extends Command
     public function __construct(
         private readonly StartTaskChainAction $startTaskChain,
         private readonly TaskOrchestratorManager $tasks,
+        private readonly TaskDependencyResolver $dependencies,
+        private readonly QueueWorkerHealth $workerHealth,
     ) {
         parent::__construct();
     }
@@ -31,23 +35,11 @@ final class RunScheduledTaskCommand extends Command
     {
         $taskName = (string) $this->argument('task');
 
-        // Guard: do not dispatch new task runs when the queue worker is down.
-        // This prevents thousands of queued records accumulating during prolonged
-        // queue outages, which can crash the application on recovery.
-        if (! $this->isQueueWorkerHealthy()) {
-            $message = 'Queue worker heartbeat is stale or missing.';
-            $this->recordSchedulingFailure($taskName, $message);
-
-            $this->warn(sprintf(
-                'Scheduled task [%s] failed to start: %s',
-                $taskName,
-                $message
-            ));
-
-            return self::SUCCESS;
-        }
-
         try {
+            if (! $this->canDispatchChain($taskName)) {
+                return self::SUCCESS;
+            }
+
             $this->startTaskChain->execute($taskName, 'scheduled');
         } catch (Throwable $exception) {
             $this->recordSchedulingFailure($taskName, $exception->getMessage());
@@ -71,31 +63,35 @@ final class RunScheduledTaskCommand extends Command
         return self::SUCCESS;
     }
 
-    /**
-     * Checks whether the queue worker has recently sent a heartbeat.
-     *
-     * Uses the same cache key and threshold as the health dashboard so behaviour
-     * is consistent across the system.
-     */
-    private function isQueueWorkerHealthy(): bool
+    private function canDispatchChain(string $taskName): bool
     {
-        $heartbeatValue = Cache::get('task_orchestrator.queue_worker_heartbeat');
+        $chain = $this->dependencies->resolveWithDependencies($taskName);
+        foreach (WorkerQueue::forTasks($chain) as $queue) {
+            $health = $this->workerHealth->inspect($queue);
+            if ($health['status'] === 'running') {
+                continue;
+            }
 
-        if (! is_string($heartbeatValue) || trim($heartbeatValue) === '') {
+            $age = $health['age_seconds'];
+            $max = $health['max_age_seconds'];
+            $reason = $age === null
+                ? sprintf('Queue worker heartbeat is missing or invalid (max %d s).', $max)
+                : sprintf('Queue worker heartbeat is stale (age %d s, max %d s).', $age, $max);
+            $warning = sprintf('Scheduled task [%s] failed to start on queue [%s]: %s', $taskName, $queue->name, $reason);
+            Log::warning($warning, [
+                'task' => $taskName,
+                'queue' => $queue->name,
+                'connection' => $queue->connection ?? config('queue.default'),
+                'heartbeat_age_seconds' => $age,
+                'heartbeat_max_age_seconds' => $max,
+            ]);
+            $this->recordSchedulingFailure($taskName, $reason);
+            $this->warn($warning);
+
             return false;
         }
 
-        $maxAgeSeconds = (int) config(
-            'task-orchestrator.health.queue_worker.heartbeat_max_age_seconds',
-            60
-        );
-
-        try {
-            return Carbon::parse($heartbeatValue)
-                ->greaterThanOrEqualTo(now()->subSeconds($maxAgeSeconds));
-        } catch (Throwable) {
-            return false;
-        }
+        return true;
     }
 
     private function recordSchedulingFailure(string $taskName, string $reason): void
@@ -112,10 +108,13 @@ final class RunScheduledTaskCommand extends Command
             return;
         }
 
+        $queue = WorkerQueue::forTask($definition);
         TaskRunRecord::query()->create([
             'id' => (string) Str::uuid(),
             'task_name' => $definition->name,
             'task_label' => $definition->label,
+            'queue' => $queue->name,
+            'queue_connection' => $queue->connection,
             'command' => $definition->command,
             'command_arguments' => $definition->arguments,
             'status' => TaskRunStatus::Failed->value,

@@ -3,6 +3,21 @@
 All notable changes to this project will be documented in this file.
 
 ---
+## [1.9.0] - 2026-12-19
+
+### Added
+- The scheduler and dashboard now track worker health separately for each queue and connection.
+- Scheduled skips now log the task, queue, connection, heartbeat age and limit. Run history distinguishes stale heartbeats from missing or invalid ones.
+
+### Fixed
+- Raised the default queue worker heartbeat limit from 60 to 300 seconds so small scheduler delays no longer skip tasks.
+- Running tasks count as worker activity until `timeout_at`. Automatic recovery no longer fails shorter tasks waiting on the same busy queue before that deadline.
+
+### Upgrade
+- Check published configuration for an explicit `health.queue_worker.heartbeat_max_age_seconds` value. An existing 60-second setting overrides the new default.
+- Run `php artisan migrate` before deploying the new code to add nullable routing columns to `task_runs`. Restart workers and allow a heartbeat cycle before critical scheduled tasks. See [operations](docs/operations.md#deploying-queue-specific-heartbeats).
+
+---
 ## [1.8.4] - 2026-11-11
 
 ### Changed

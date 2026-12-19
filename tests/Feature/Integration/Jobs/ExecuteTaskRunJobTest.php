@@ -236,9 +236,9 @@ class ExecuteTaskRunJobTest extends TestCase
 
         Cache::flush();
 
-        $this->assertNull(Cache::get('task_orchestrator.queue_worker_heartbeat'));
+        $this->assertNull(Cache::get('task_orchestrator.queue_worker_heartbeat.imports'));
 
-        $job = new ExecuteTaskRunJob($taskRunId);
+        $job = (new ExecuteTaskRunJob($taskRunId))->onQueue('imports');
         $action = $this->app->make(ExecuteTaskRunAction::class);
 
         try {
@@ -248,8 +248,9 @@ class ExecuteTaskRunJobTest extends TestCase
         }
 
         // After handle(), the heartbeat should be written to cache (in the finally block)
-        $heartbeat = Cache::get('task_orchestrator.queue_worker_heartbeat');
+        $heartbeat = Cache::get('task_orchestrator.queue_worker_heartbeat.imports');
         $this->assertNotNull($heartbeat, 'Heartbeat should be written to cache after execution');
+        $this->assertNull(Cache::get('task_orchestrator.queue_worker_heartbeat.default'));
     }
 
     /**
@@ -282,7 +283,7 @@ class ExecuteTaskRunJobTest extends TestCase
         }
 
         // Heartbeat should still be written (in the finally block)
-        $heartbeat = Cache::get('task_orchestrator.queue_worker_heartbeat');
+        $heartbeat = Cache::get('task_orchestrator.queue_worker_heartbeat.default');
         $this->assertNotNull($heartbeat, 'Heartbeat should be written to cache even when action throws');
     }
 }

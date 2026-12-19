@@ -13,15 +13,16 @@ final class SystemHealthInspector
 {
     public function __construct(
         private readonly HealthStateCalculator $stateCalculator,
-    ) {
-    }
+        private readonly QueueWorkerHealth $workerHealth,
+        private readonly TaskOrchestratorManager $tasks,
+    ) {}
 
     /**
      * @return array{
      *     status: string,
      *     queue: array{status: string, pending_jobs: int|null, oldest_pending_job_age_seconds: int|null},
      *     scheduler: array{status: string, last_heartbeat_at: string|null},
-     *     queue_worker: array{status: string, last_heartbeat_at: string|null},
+     *     queue_worker: array{status: string, last_heartbeat_at: string|null, queues: list<array>},
      *     pending_jobs: int|null,
      *     oldest_pending_job_age_seconds: int|null,
      *     message: string
@@ -36,11 +37,7 @@ final class SystemHealthInspector
         $stuckThresholdSeconds = (int) config('task-orchestrator.health.queue_stuck_threshold_seconds', 300);
         $lastHeartbeatAt = $this->getSchedulerHeartbeat();
         $heartbeatMaxAgeSeconds = (int) config('task-orchestrator.health.scheduler_heartbeat_max_age_seconds', 180);
-        $lastQueueWorkerHeartbeatAt = $this->getQueueWorkerHeartbeat();
-        $queueWorkerHeartbeatMaxAgeSeconds = (int) config(
-            'task-orchestrator.health.queue_worker.heartbeat_max_age_seconds',
-            60
-        );
+        $queueWorkers = $this->inspectQueueWorkers();
         $now = CarbonImmutable::now();
 
         $queueStatus = $this->stateCalculator->queueStatus(
@@ -55,11 +52,7 @@ final class SystemHealthInspector
             $heartbeatMaxAgeSeconds
         );
 
-        $queueWorkerStatus = $this->stateCalculator->queueWorkerStatus(
-            $lastQueueWorkerHeartbeatAt,
-            $now,
-            $queueWorkerHeartbeatMaxAgeSeconds
-        );
+        $queueWorkerStatus = $queueWorkers['status'];
         $pendingJobsForAggregation = $pendingJobs ?? 0;
         $overallStatus = $this->stateCalculator->overallStatus(
             $queueStatus,
@@ -85,10 +78,7 @@ final class SystemHealthInspector
                 'status' => $schedulerStatus,
                 'last_heartbeat_at' => $lastHeartbeatAt?->toIso8601String(),
             ],
-            'queue_worker' => [
-                'status' => $queueWorkerStatus,
-                'last_heartbeat_at' => $lastQueueWorkerHeartbeatAt?->toIso8601String(),
-            ],
+            'queue_worker' => $queueWorkers,
             // Keep top-level metrics for backward compatibility in the dashboard payload.
             'pending_jobs' => $pendingJobs,
             'oldest_pending_job_age_seconds' => $oldestPendingJobAgeSeconds,
@@ -154,18 +144,17 @@ final class SystemHealthInspector
         }
     }
 
-    private function getQueueWorkerHeartbeat(): ?CarbonImmutable
+    private function inspectQueueWorkers(): array
     {
-        $heartbeatValue = Cache::get('task_orchestrator.queue_worker_heartbeat');
+        $queues = collect(WorkerQueue::forTasks($this->tasks->all()))
+            ->map($this->workerHealth->inspect(...));
 
-        if (! is_string($heartbeatValue) || trim($heartbeatValue) === '') {
-            return null;
-        }
+        $oldest = $queues->sortByDesc(fn (array $queue): int => $queue['age_seconds'] ?? PHP_INT_MAX)->first();
 
-        try {
-            return CarbonImmutable::parse($heartbeatValue);
-        } catch (Throwable) {
-            return null;
-        }
+        return [
+            'status' => $queues->contains('status', 'down') ? 'down' : 'running',
+            'last_heartbeat_at' => $oldest['last_heartbeat_at'],
+            'queues' => $queues->all(),
+        ];
     }
 }

@@ -167,16 +167,20 @@ Threshold (in seconds) used to classify queue state as `stuck`.
 
 ### health.queue_worker.heartbeat_max_age_seconds
 
-Maximum age for queue worker heartbeat before worker state is considered `down`.
+Maximum acceptable age in seconds, inclusive, for a heartbeat on the task's queue and connection. Both scheduled starts and the dashboard use this value.
 
 ```php
 300
 ```
 
+Allow **at least 3 times the heartbeat interval** (180 seconds at one tick per minute). Use 300 seconds for frequent worker restarts or a busy `default` queue. The scheduler checks tasks before dispatching the current minute's heartbeat jobs. Allow for startup jitter, missed ticks, worker sleep and queue delays. A larger value also delays detection of a stopped worker.
+
 Queue worker heartbeat is updated by:
 
-* scheduled `QueueHeartbeatJob`
-* task execution updates in `ExecuteTaskRunJob`
+* a scheduled `QueueHeartbeatJob` for each distinct queue and connection
+* `ExecuteTaskRunJob` at the start and end of execution
+
+A running task on the same queue and connection with `timeout_at > now()` also counts as evidence of a busy worker. A queued task alone never qualifies. See [operations](operations.md#queue-and-scheduler-health).
 
 ---
 

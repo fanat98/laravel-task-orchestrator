@@ -9,13 +9,13 @@ use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 use Malsa\TaskOrchestrator\Actions\ExecuteTaskRunAction;
 use Malsa\TaskOrchestrator\Actions\NotificationEvaluationAction;
 use Malsa\TaskOrchestrator\Domain\Enums\TaskRunStatus;
 use Malsa\TaskOrchestrator\Models\TaskRunRecord;
 use Malsa\TaskOrchestrator\Support\TaskOrchestratorManager;
+use Malsa\TaskOrchestrator\Support\WorkerQueue;
 use Throwable;
 
 final class ExecuteTaskRunJob implements ShouldQueue
@@ -26,6 +26,7 @@ final class ExecuteTaskRunJob implements ShouldQueue
     use SerializesModels;
 
     public bool $failOnTimeout = true;
+
     public int $timeout;
 
     public function __construct(
@@ -40,12 +41,13 @@ final class ExecuteTaskRunJob implements ShouldQueue
      */
     public function handle(ExecuteTaskRunAction $executeTaskRun): void
     {
-        $this->touchQueueWorkerHeartbeat();
+        $queue = new WorkerQueue($this->queue, $this->connection);
+        $queue->recordHeartbeat();
 
         try {
             $executeTaskRun->execute($this->taskRunId);
         } finally {
-            $this->touchQueueWorkerHeartbeat();
+            $queue->recordHeartbeat();
         }
     }
 
@@ -101,10 +103,5 @@ final class ExecuteTaskRunJob implements ShouldQueue
                 'exception' => $e,
             ]);
         }
-    }
-
-    private function touchQueueWorkerHeartbeat(): void
-    {
-        Cache::put('task_orchestrator.queue_worker_heartbeat', now()->toIso8601String(), now()->addDay());
     }
 }

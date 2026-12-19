@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace Malsa\TaskOrchestrator\Models;
 
+use DateTimeInterface;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Malsa\TaskOrchestrator\Domain\Enums\TaskRunStatus;
 
 final class TaskRunRecord extends OrchestratorModel
 {
@@ -15,6 +17,16 @@ final class TaskRunRecord extends OrchestratorModel
     protected $keyType = 'string';
 
     protected $guarded = [];
+
+    public static function hasRunningTask(string $queue, ?string $connection, DateTimeInterface $now): bool
+    {
+        return self::query()
+            ->where('queue', $queue)
+            ->where('queue_connection', $connection)
+            ->where('status', TaskRunStatus::Running->value)
+            ->where('timeout_at', '>', $now)
+            ->exists();
+    }
 
     protected function casts(): array
     {

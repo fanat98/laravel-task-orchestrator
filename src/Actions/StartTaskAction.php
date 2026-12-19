@@ -12,14 +12,14 @@ use Malsa\TaskOrchestrator\Models\TaskRunRecord;
 use Malsa\TaskOrchestrator\Support\ExecutionBlockingGuard;
 use Malsa\TaskOrchestrator\Support\TaskContext;
 use Malsa\TaskOrchestrator\Support\TaskOrchestratorManager;
+use Malsa\TaskOrchestrator\Support\WorkerQueue;
 
 final readonly class StartTaskAction
 {
     public function __construct(
         private TaskOrchestratorManager $tasks,
         private ExecutionBlockingGuard $executionBlockingGuard,
-    ) {
-    }
+    ) {}
 
     /**
      * @return array{run: TaskRun, context: TaskContext, record: TaskRunRecord}
@@ -28,8 +28,7 @@ final readonly class StartTaskAction
         string $taskName,
         string $triggerType = 'manual',
         ?string $pipelineId = null,
-    ): array
-    {
+    ): array {
         $definition = $this->tasks->find($taskName);
 
         if ($definition === null) {
@@ -50,11 +49,13 @@ final readonly class StartTaskAction
             60
         );
 
-
+        $queue = WorkerQueue::forTask($definition);
         $record = TaskRunRecord::query()->create([
             'id' => $taskRunId,
             'task_name' => $definition->name,
             'task_label' => $definition->label,
+            'queue' => $queue->name,
+            'queue_connection' => $queue->connection,
             'command' => $definition->command,
             'command_arguments' => $definition->arguments,
             'status' => TaskRunStatus::Queued->value,
@@ -64,8 +65,6 @@ final readonly class StartTaskAction
             'started_at' => null,
             'finished_at' => null,
         ]);
-
-
 
         $dispatch = ExecuteTaskRunJob::dispatch($taskRunId, $timeoutSeconds);
 

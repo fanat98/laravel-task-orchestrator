@@ -50,7 +50,7 @@ class DashboardStatusControllerTest extends TestCase
 
         // Set scheduler heartbeat so health inspector can report
         Cache::put('task-orchestrator:scheduler-heartbeat', now()->toIso8601String(), 3600);
-        Cache::put('task_orchestrator.queue_worker_heartbeat', now()->toIso8601String(), 3600);
+        Cache::put('task_orchestrator.queue_worker_heartbeat.default', now()->subSeconds(61)->toIso8601String(), 3600);
 
         $response = $this->getJson(route('task-orchestrator.api.dashboard'));
 

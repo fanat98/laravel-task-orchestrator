@@ -43,7 +43,8 @@ return [
     'health' => [
         'queue_stuck_threshold_seconds' => 300,
         'queue_worker' => [
-            'heartbeat_max_age_seconds' => 60,
+            // Allow at least three one-minute intervals for scheduler jitter and worker restarts.
+            'heartbeat_max_age_seconds' => 300,
         ],
         'scheduler_heartbeat_cache_key' => 'task-orchestrator:scheduler-heartbeat',
         'scheduler_heartbeat_max_age_seconds' => 180,

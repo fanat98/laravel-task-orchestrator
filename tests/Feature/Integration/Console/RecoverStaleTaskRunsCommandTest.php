@@ -6,9 +6,13 @@ namespace Malsa\TaskOrchestrator\Tests\Feature\Integration\Console;
 
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
+use Malsa\TaskOrchestrator\Actions\StartTaskAction;
 use Malsa\TaskOrchestrator\Domain\Enums\TaskRunStatus;
+use Malsa\TaskOrchestrator\Domain\TaskDefinition;
 use Malsa\TaskOrchestrator\Models\TaskRunRecord;
+use Malsa\TaskOrchestrator\Support\TaskOrchestratorManager;
 use Malsa\TaskOrchestrator\Tests\TestCase;
 
 /**
@@ -19,6 +23,38 @@ use Malsa\TaskOrchestrator\Tests\TestCase;
 class RecoverStaleTaskRunsCommandTest extends TestCase
 {
     use RefreshDatabase;
+
+    private const RECOVER = 'task-orchestrator:recover-stale-runs';
+
+    public function test_recovery_protects_waiting_jobs_only_until_the_busy_workers_deadline(): void
+    {
+        Queue::fake();
+        $this->freezeSecond();
+        $tasks = app(TaskOrchestratorManager::class);
+        $tasks->register(TaskDefinition::make('first')->command('app:first')->queue('imports')->timeoutMinutes(90));
+        $tasks->register(TaskDefinition::make('second')->command('app:second')->queue('imports')->timeoutMinutes(5));
+        $tasks->register(TaskDefinition::make('other')->command('app:other')->timeoutMinutes(5));
+        $start = app(StartTaskAction::class);
+        $busy = $start->execute('first')['record'];
+        $busy->update([
+            'status' => TaskRunStatus::Running->value,
+            'started_at' => now(),
+            'timeout_at' => now()->addMinutes(90),
+        ]);
+        $waiting = $start->execute('second')['record'];
+        $other = $start->execute('other')['record'];
+
+        $this->travelTo($busy->timeout_at->copy()->subSecond());
+        $this->artisan(self::RECOVER)->assertSuccessful();
+        $this->assertSame(TaskRunStatus::Running->value, $busy->refresh()->status);
+        $this->assertSame(TaskRunStatus::Queued->value, $waiting->refresh()->status);
+        $this->assertSame(TaskRunStatus::Failed->value, $other->refresh()->status);
+
+        $this->travel(1)->second();
+        $this->artisan(self::RECOVER)->assertSuccessful();
+        $this->assertSame(TaskRunStatus::Failed->value, $busy->refresh()->status);
+        $this->assertSame(TaskRunStatus::Failed->value, $waiting->refresh()->status);
+    }
 
     /**
      * Test: marks stale running tasks as failed.
@@ -38,7 +74,7 @@ class RecoverStaleTaskRunsCommandTest extends TestCase
             'started_at' => Carbon::now()->subMinutes(20),
         ]);
 
-        $this->artisan('task-orchestrator:recover-stale-runs')
+        $this->artisan(self::RECOVER)
             ->assertSuccessful();
 
         $staleRun->refresh();
@@ -67,7 +103,7 @@ class RecoverStaleTaskRunsCommandTest extends TestCase
             'started_at' => Carbon::now()->subMinutes(2),
         ]);
 
-        $this->artisan('task-orchestrator:recover-stale-runs')
+        $this->artisan(self::RECOVER)
             ->assertSuccessful();
 
         $recentRun->refresh();
@@ -95,7 +131,7 @@ class RecoverStaleTaskRunsCommandTest extends TestCase
         ]);
 
         // With --minutes=5, the 6-minute-old run should be stale
-        $this->artisan('task-orchestrator:recover-stale-runs', ['--minutes' => 5])
+        $this->artisan(self::RECOVER, ['--minutes' => 5])
             ->assertSuccessful();
 
         $run->refresh();
@@ -110,7 +146,7 @@ class RecoverStaleTaskRunsCommandTest extends TestCase
      */
     public function test_outputs_no_stale_runs_message_when_nothing_to_recover(): void
     {
-        $this->artisan('task-orchestrator:recover-stale-runs')
+        $this->artisan(self::RECOVER)
             ->expectsOutput('No stale runs found.')
             ->assertSuccessful();
     }

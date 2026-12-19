@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Malsa\TaskOrchestrator;
 
+use Illuminate\Console\Scheduling\Schedule;
+use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Contracts\Container\BindingResolutionException;
 use Illuminate\Support\ServiceProvider;
 use Malsa\TaskOrchestrator\Actions\ExecuteTaskRunAction;
@@ -12,7 +14,12 @@ use Malsa\TaskOrchestrator\Actions\RetryTaskRunAction;
 use Malsa\TaskOrchestrator\Actions\StartDownstreamTasksAction;
 use Malsa\TaskOrchestrator\Actions\StartTaskAction;
 use Malsa\TaskOrchestrator\Actions\StartTaskChainAction;
+use Malsa\TaskOrchestrator\Console\Commands\RecordSchedulerHeartbeatCommand;
+use Malsa\TaskOrchestrator\Console\Commands\RecoverStaleTaskRunsCommand;
+use Malsa\TaskOrchestrator\Console\Commands\RunScheduledTaskCommand;
 use Malsa\TaskOrchestrator\Contracts\TaskRegistry;
+use Malsa\TaskOrchestrator\Http\Middleware\AuthorizeTaskOrchestrator;
+use Malsa\TaskOrchestrator\Jobs\QueueHeartbeatJob;
 use Malsa\TaskOrchestrator\Registry\InMemoryTaskRegistry;
 use Malsa\TaskOrchestrator\Support\CommandDiscoveryRegistrar;
 use Malsa\TaskOrchestrator\Support\CurrentTaskRunStore;
@@ -24,7 +31,6 @@ use Malsa\TaskOrchestrator\Support\NotificationConfigResolver;
 use Malsa\TaskOrchestrator\Support\RecoveryDetector;
 use Malsa\TaskOrchestrator\Support\ScheduledArtisanCallback;
 use Malsa\TaskOrchestrator\Support\SystemHealthInspector;
-use Malsa\TaskOrchestrator\Support\TaskStartBlockingEvaluator;
 use Malsa\TaskOrchestrator\Support\TaskDependencyCompletionGuard;
 use Malsa\TaskOrchestrator\Support\TaskDependencyResolver;
 use Malsa\TaskOrchestrator\Support\TaskDependencyValidator;
@@ -32,7 +38,8 @@ use Malsa\TaskOrchestrator\Support\TaskDownstreamResolver;
 use Malsa\TaskOrchestrator\Support\TaskOrchestratorManager;
 use Malsa\TaskOrchestrator\Support\TaskProgressUpdater;
 use Malsa\TaskOrchestrator\Support\TaskScheduleCalculator;
-use Malsa\TaskOrchestrator\Jobs\QueueHeartbeatJob;
+use Malsa\TaskOrchestrator\Support\TaskStartBlockingEvaluator;
+use Malsa\TaskOrchestrator\Support\WorkerQueue;
 use Psr\Log\LoggerInterface;
 
 final class TaskOrchestratorServiceProvider extends ServiceProvider
@@ -40,7 +47,7 @@ final class TaskOrchestratorServiceProvider extends ServiceProvider
     public function register(): void
     {
         $this->mergeConfigFrom(
-            __DIR__ . '/../config/task-orchestrator.php',
+            __DIR__.'/../config/task-orchestrator.php',
             'task-orchestrator'
         );
 
@@ -60,7 +67,7 @@ final class TaskOrchestratorServiceProvider extends ServiceProvider
         });
 
         $this->app->singleton(TaskStartBlockingEvaluator::class, function (): TaskStartBlockingEvaluator {
-            return new TaskStartBlockingEvaluator();
+            return new TaskStartBlockingEvaluator;
         });
 
         $this->app->singleton(ExecutionBlockingGuard::class, function ($app): ExecutionBlockingGuard {
@@ -76,7 +83,7 @@ final class TaskOrchestratorServiceProvider extends ServiceProvider
         });
 
         $this->app->singleton(DiscoveredTaskDefinitionFactory::class, function (): DiscoveredTaskDefinitionFactory {
-            return new DiscoveredTaskDefinitionFactory();
+            return new DiscoveredTaskDefinitionFactory;
         });
 
         $this->app->singleton(CommandDiscoveryRegistrar::class, function ($app): CommandDiscoveryRegistrar {
@@ -88,7 +95,7 @@ final class TaskOrchestratorServiceProvider extends ServiceProvider
 
         $this->app->singleton(ExecuteTaskRunAction::class, function ($app): ExecuteTaskRunAction {
             return new ExecuteTaskRunAction(
-                $app->make(\Illuminate\Contracts\Console\Kernel::class),
+                $app->make(Kernel::class),
                 $app->make(CurrentTaskRunStore::class),
                 $app->make(StartDownstreamTasksAction::class),
                 $app->bound('mail.manager') ? $app->make(NotificationEvaluationAction::class) : null,
@@ -96,7 +103,7 @@ final class TaskOrchestratorServiceProvider extends ServiceProvider
         });
 
         $this->app->singleton(CurrentTaskRunStore::class, function (): CurrentTaskRunStore {
-            return new CurrentTaskRunStore();
+            return new CurrentTaskRunStore;
         });
 
         $this->app->singleton(TaskProgressUpdater::class, function ($app): TaskProgressUpdater {
@@ -109,22 +116,18 @@ final class TaskOrchestratorServiceProvider extends ServiceProvider
             return $app->make(TaskProgressUpdater::class);
         });
 
-        $this->app->singleton(SystemHealthInspector::class, function (): SystemHealthInspector {
-            return new SystemHealthInspector(
-                $this->app->make(HealthStateCalculator::class),
-            );
-        });
+        $this->app->singleton(SystemHealthInspector::class);
 
         $this->app->singleton(HealthStateCalculator::class, function (): HealthStateCalculator {
-            return new HealthStateCalculator();
+            return new HealthStateCalculator;
         });
 
         $this->app->singleton(TaskScheduleCalculator::class, function (): TaskScheduleCalculator {
-            return new TaskScheduleCalculator();
+            return new TaskScheduleCalculator;
         });
 
         $this->app->singleton(DiscoveredScheduleRegistrar::class, function () {
-            return new DiscoveredScheduleRegistrar();
+            return new DiscoveredScheduleRegistrar;
         });
 
         $this->app->singleton(TaskDependencyResolver::class, function ($app): TaskDependencyResolver {
@@ -155,7 +158,7 @@ final class TaskOrchestratorServiceProvider extends ServiceProvider
         });
 
         $this->app->singleton(TaskDependencyCompletionGuard::class, function (): TaskDependencyCompletionGuard {
-            return new TaskDependencyCompletionGuard();
+            return new TaskDependencyCompletionGuard;
         });
 
         // Register notification services — these have no hard dependency on mail.
@@ -168,7 +171,7 @@ final class TaskOrchestratorServiceProvider extends ServiceProvider
         });
 
         $this->app->singleton(RecoveryDetector::class, function (): RecoveryDetector {
-            return new RecoveryDetector();
+            return new RecoveryDetector;
         });
 
         $this->app->singleton(NotificationEvaluationAction::class, function ($app): NotificationEvaluationAction {
@@ -183,23 +186,23 @@ final class TaskOrchestratorServiceProvider extends ServiceProvider
     public function boot(): void
     {
         $this->publishes([
-            __DIR__ . '/../config/task-orchestrator.php' => config_path('task-orchestrator.php'),
+            __DIR__.'/../config/task-orchestrator.php' => config_path('task-orchestrator.php'),
         ], 'task-orchestrator-config');
 
         $this->publishes([
-            __DIR__ . '/../public/build' => public_path('vendor/task-orchestrator/build'),
+            __DIR__.'/../public/build' => public_path('vendor/task-orchestrator/build'),
         ], 'task-orchestrator-assets');
 
         $this->publishes([
-            __DIR__ . '/../resources/views' => resource_path('views/vendor/task-orchestrator'),
+            __DIR__.'/../resources/views' => resource_path('views/vendor/task-orchestrator'),
         ], 'task-orchestrator-views');
 
-        $this->loadMigrationsFrom(__DIR__ . '/../database/migrations');
-        $this->loadViewsFrom(__DIR__ . '/../resources/views', 'task-orchestrator');
+        $this->loadMigrationsFrom(__DIR__.'/../database/migrations');
+        $this->loadViewsFrom(__DIR__.'/../resources/views', 'task-orchestrator');
 
         $this->app['router']->aliasMiddleware(
             'task-orchestrator.auth',
-            \Malsa\TaskOrchestrator\Http\Middleware\AuthorizeTaskOrchestrator::class
+            AuthorizeTaskOrchestrator::class
         );
 
         $this->registerDiscoveredCommands();
@@ -207,9 +210,9 @@ final class TaskOrchestratorServiceProvider extends ServiceProvider
 
         if ($this->app->runningInConsole()) {
             $this->commands([
-                \Malsa\TaskOrchestrator\Console\Commands\RunScheduledTaskCommand::class,
-                \Malsa\TaskOrchestrator\Console\Commands\RecoverStaleTaskRunsCommand::class,
-                \Malsa\TaskOrchestrator\Console\Commands\RecordSchedulerHeartbeatCommand::class,
+                RunScheduledTaskCommand::class,
+                RecoverStaleTaskRunsCommand::class,
+                RecordSchedulerHeartbeatCommand::class,
             ]);
         }
 
@@ -219,10 +222,10 @@ final class TaskOrchestratorServiceProvider extends ServiceProvider
             }
 
             $this->app->afterResolving(
-                \Illuminate\Console\Scheduling\Schedule::class,
-                function (\Illuminate\Console\Scheduling\Schedule $schedule) {
-                    $tasks = $this->app->make(\Malsa\TaskOrchestrator\Support\TaskOrchestratorManager::class);
-                    $registrar = $this->app->make(\Malsa\TaskOrchestrator\Support\DiscoveredScheduleRegistrar::class);
+                Schedule::class,
+                function (Schedule $schedule) {
+                    $tasks = $this->app->make(TaskOrchestratorManager::class);
+                    $registrar = $this->app->make(DiscoveredScheduleRegistrar::class);
 
                     $registrar->register($schedule, $tasks);
 
@@ -236,16 +239,18 @@ final class TaskOrchestratorServiceProvider extends ServiceProvider
                         ->name('task-orchestrator:record-scheduler-heartbeat')
                         ->everyMinute();
 
-                    $schedule->job((new QueueHeartbeatJob())->onQueue('default'))
-                        ->everyMinute();
+                    foreach (WorkerQueue::forTasks($tasks->all()) as $queue) {
+                        // Laravel acquires the unique lock before applying Schedule::job() routing arguments.
+                        $job = (new QueueHeartbeatJob)->onConnection($queue->connection)->onQueue($queue->name);
+                        $schedule->job($job)->name($queue->heartbeatKey())->everyMinute();
+                    }
                 }
             );
         });
 
         $this->app->singleton(TaskDependencyValidator::class, function (): TaskDependencyValidator {
-            return new TaskDependencyValidator();
+            return new TaskDependencyValidator;
         });
-
 
     }
 
@@ -259,7 +264,7 @@ final class TaskOrchestratorServiceProvider extends ServiceProvider
             ->middleware($middleware)
             ->prefix(config('task-orchestrator.route_prefix', 'task-orchestrator'))
             ->as('task-orchestrator.')
-            ->group(__DIR__ . '/../routes/web.php');
+            ->group(__DIR__.'/../routes/web.php');
     }
 
     /**
@@ -285,13 +290,13 @@ final class TaskOrchestratorServiceProvider extends ServiceProvider
             return;
         }
 
-        $this->app->make(\Malsa\TaskOrchestrator\Support\CommandDiscoveryRegistrar::class)
+        $this->app->make(CommandDiscoveryRegistrar::class)
             ->register($commands);
 
         try {
             $this->app->make(TaskDependencyValidator::class)
                 ->validate(
-                    $this->app->make(\Malsa\TaskOrchestrator\Support\TaskOrchestratorManager::class)->all()
+                    $this->app->make(TaskOrchestratorManager::class)->all()
                 );
         } catch (\Throwable $exception) {
             if (config('task-orchestrator.fail_on_invalid_dependencies', false)) {

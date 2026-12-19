@@ -31,6 +31,29 @@ class ShellFreeSchedulingTest extends TestCase
 
     private const RUN_SCHEDULED_TASK = 'task-orchestrator:run-scheduled-task';
 
+    public function test_scheduler_starts_import_when_next_tick_is_one_second_late(): void
+    {
+        $this->app->make(TaskOrchestratorManager::class)->register(
+            TaskDefinition::make('daily-import')
+                ->command('app:import')
+                ->queue('imports')
+                ->schedule(['expression' => '10 12 * * *'])
+        );
+
+        $this->travelTo(now()->setTime(12, 9, 5));
+        $this->artisan('schedule:run')->assertSuccessful();
+        $this->assertDatabaseCount('task_runs', 0);
+
+        Queue::fake();
+        $this->travelTo(now()->setTime(12, 10, 6));
+        $this->artisan('schedule:run')->assertSuccessful();
+
+        $run = TaskRunRecord::query()->sole();
+        $this->assertSame(TaskRunStatus::Queued->value, $run->status, (string) $run->failure_message);
+        $this->assertSame('imports', $run->queue);
+        Queue::assertPushedOn('imports', ExecuteTaskRunJob::class);
+    }
+
     public function test_discovered_task_is_registered_as_callback_without_shell_command(): void
     {
         $event = $this->registerAndFind($this->scheduledTask('nightly-import'));
@@ -58,7 +81,7 @@ class ShellFreeSchedulingTest extends TestCase
         $other = $this->registerAndFind($this->scheduledTask('other-import'));
 
         $this->assertTrue($first->withoutOverlapping);
-        $this->assertSame(self::RUN_SCHEDULED_TASK . ' nightly-import', $first->description);
+        $this->assertSame(self::RUN_SCHEDULED_TASK.' nightly-import', $first->description);
         $this->assertSame($first->mutexName(), $second->mutexName());
         $this->assertNotSame($first->mutexName(), $other->mutexName());
     }
@@ -72,11 +95,11 @@ class ShellFreeSchedulingTest extends TestCase
 
     public function test_task_without_schedule_is_not_registered(): void
     {
-        $schedule = new Schedule();
-        $manager = new TaskOrchestratorManager(new InMemoryTaskRegistry());
+        $schedule = new Schedule;
+        $manager = new TaskOrchestratorManager(new InMemoryTaskRegistry);
         $manager->register(TaskDefinition::make('manual')->command('app:manual'));
 
-        (new DiscoveredScheduleRegistrar())->register($schedule, $manager);
+        (new DiscoveredScheduleRegistrar)->register($schedule, $manager);
 
         $this->assertSame([], $schedule->events());
     }
@@ -123,7 +146,7 @@ class ShellFreeSchedulingTest extends TestCase
     public function test_scheduled_callback_dispatches_task_when_queue_worker_is_healthy(): void
     {
         Queue::fake();
-        Cache::put('task_orchestrator.queue_worker_heartbeat', now()->toIso8601String(), now()->addDay());
+        Cache::put('task_orchestrator.queue_worker_heartbeat.default', now()->toIso8601String(), now()->addDay());
 
         $event = $this->registerAndFind($this->scheduledTask('nightly-import'));
         $event->run($this->app);
@@ -135,7 +158,7 @@ class ShellFreeSchedulingTest extends TestCase
     public function test_scheduled_callback_records_failure_when_queue_worker_is_down(): void
     {
         Queue::fake();
-        Cache::forget('task_orchestrator.queue_worker_heartbeat');
+        Cache::forget('task_orchestrator.queue_worker_heartbeat.default');
 
         $event = $this->registerAndFind($this->scheduledTask('nightly-import'));
         $event->run($this->app);
@@ -165,11 +188,11 @@ class ShellFreeSchedulingTest extends TestCase
 
     private function findEvent(string $taskName): CallbackEvent
     {
-        $schedule = new Schedule();
-        (new DiscoveredScheduleRegistrar())->register($schedule, $this->app->make(TaskOrchestratorManager::class));
+        $schedule = new Schedule;
+        (new DiscoveredScheduleRegistrar)->register($schedule, $this->app->make(TaskOrchestratorManager::class));
 
         $event = collect($schedule->events())
-            ->first(fn (Event $event) => $event->description === self::RUN_SCHEDULED_TASK . ' ' . $taskName);
+            ->first(fn (Event $event) => $event->description === self::RUN_SCHEDULED_TASK.' '.$taskName);
 
         $this->assertInstanceOf(CallbackEvent::class, $event);
 
@@ -180,7 +203,7 @@ class ShellFreeSchedulingTest extends TestCase
     {
         Artisan::command('test:exit-code {code}', fn (string $code): int => (int) $code);
 
-        $event = (new Schedule())
+        $event = (new Schedule)
             ->call(new ScheduledArtisanCallback('test:exit-code', ['code' => (string) $exitCode]))
             ->name('test:exit-code');
         $event->run($this->app);
@@ -196,4 +219,3 @@ class ShellFreeSchedulingTest extends TestCase
         return $callback;
     }
 }
-
