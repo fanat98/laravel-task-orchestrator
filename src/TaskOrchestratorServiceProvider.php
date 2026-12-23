@@ -7,6 +7,11 @@ namespace Malsa\TaskOrchestrator;
 use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Contracts\Container\BindingResolutionException;
+use Illuminate\Queue\Events\JobExceptionOccurred;
+use Illuminate\Queue\Events\JobFailed;
+use Illuminate\Queue\Events\JobProcessed;
+use Illuminate\Queue\Events\JobProcessing;
+use Illuminate\Queue\Events\Looping;
 use Illuminate\Support\ServiceProvider;
 use Malsa\TaskOrchestrator\Actions\ExecuteTaskRunAction;
 use Malsa\TaskOrchestrator\Actions\NotificationEvaluationAction;
@@ -19,7 +24,7 @@ use Malsa\TaskOrchestrator\Console\Commands\RecoverStaleTaskRunsCommand;
 use Malsa\TaskOrchestrator\Console\Commands\RunScheduledTaskCommand;
 use Malsa\TaskOrchestrator\Contracts\TaskRegistry;
 use Malsa\TaskOrchestrator\Http\Middleware\AuthorizeTaskOrchestrator;
-use Malsa\TaskOrchestrator\Jobs\QueueHeartbeatJob;
+use Malsa\TaskOrchestrator\Listeners\RecordQueueWorkerOccupancy;
 use Malsa\TaskOrchestrator\Registry\InMemoryTaskRegistry;
 use Malsa\TaskOrchestrator\Support\CommandDiscoveryRegistrar;
 use Malsa\TaskOrchestrator\Support\CurrentTaskRunStore;
@@ -28,6 +33,7 @@ use Malsa\TaskOrchestrator\Support\DiscoveredTaskDefinitionFactory;
 use Malsa\TaskOrchestrator\Support\ExecutionBlockingGuard;
 use Malsa\TaskOrchestrator\Support\HealthStateCalculator;
 use Malsa\TaskOrchestrator\Support\NotificationConfigResolver;
+use Malsa\TaskOrchestrator\Support\QueueHeartbeatDispatcher;
 use Malsa\TaskOrchestrator\Support\RecoveryDetector;
 use Malsa\TaskOrchestrator\Support\ScheduledArtisanCallback;
 use Malsa\TaskOrchestrator\Support\SystemHealthInspector;
@@ -118,6 +124,9 @@ final class TaskOrchestratorServiceProvider extends ServiceProvider
 
         $this->app->singleton(SystemHealthInspector::class);
 
+        // Remembers the queues of the current worker process between queue events.
+        $this->app->singleton(RecordQueueWorkerOccupancy::class);
+
         $this->app->singleton(HealthStateCalculator::class, function (): HealthStateCalculator {
             return new HealthStateCalculator;
         });
@@ -207,6 +216,7 @@ final class TaskOrchestratorServiceProvider extends ServiceProvider
 
         $this->registerDiscoveredCommands();
         $this->registerRoutes();
+        $this->registerWorkerListeners();
 
         if ($this->app->runningInConsole()) {
             $this->commands([
@@ -240,9 +250,10 @@ final class TaskOrchestratorServiceProvider extends ServiceProvider
                         ->everyMinute();
 
                     foreach (WorkerQueue::forTasks($tasks->all()) as $queue) {
-                        // Laravel acquires the unique lock before applying Schedule::job() routing arguments.
-                        $job = (new QueueHeartbeatJob)->onConnection($queue->connection)->onQueue($queue->name);
-                        $schedule->job($job)->name($queue->heartbeatKey())->everyMinute();
+                        // Dispatches a probe only when none is outstanding for this queue.
+                        $schedule->call(new QueueHeartbeatDispatcher($queue))
+                            ->name($queue->heartbeatKey())
+                            ->everyMinute();
                     }
                 }
             );
@@ -265,6 +276,16 @@ final class TaskOrchestratorServiceProvider extends ServiceProvider
             ->prefix(config('task-orchestrator.route_prefix', 'task-orchestrator'))
             ->as('task-orchestrator.')
             ->group(__DIR__.'/../routes/web.php');
+    }
+
+    private function registerWorkerListeners(): void
+    {
+        $events = $this->app['events'];
+        $events->listen(Looping::class, [RecordQueueWorkerOccupancy::class, 'looping']);
+        $events->listen(JobProcessing::class, [RecordQueueWorkerOccupancy::class, 'processing']);
+        foreach ([JobProcessed::class, JobExceptionOccurred::class, JobFailed::class] as $event) {
+            $events->listen($event, [RecordQueueWorkerOccupancy::class, 'finished']);
+        }
     }
 
     /**

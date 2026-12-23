@@ -6,124 +6,163 @@ namespace Malsa\TaskOrchestrator\Support;
 
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\Cache;
-use Illuminate\Support\Facades\DB;
+use Malsa\TaskOrchestrator\Domain\Enums\TaskRunStatus;
+use Malsa\TaskOrchestrator\Models\TaskRunRecord;
 use Throwable;
 
 final class SystemHealthInspector
 {
+    private const STATUS = 'status';
+
+    private const QUEUE = 'queue';
+
+    private const LAST_HEARTBEAT_AT = 'last_heartbeat_at';
+
+    private const PENDING_JOBS = 'pending_jobs';
+
+    private const OLDEST_AGE = 'oldest_pending_job_age_seconds';
+
     public function __construct(
         private readonly HealthStateCalculator $stateCalculator,
-        private readonly QueueWorkerHealth $workerHealth,
+        private readonly QueueHealthEvaluator $queueEvaluator,
+        private readonly QueueBacklogInspector $backlogInspector,
+        private readonly QueueOccupancy $occupancy,
         private readonly TaskOrchestratorManager $tasks,
     ) {}
 
     /**
-     * @return array{
-     *     status: string,
-     *     queue: array{status: string, pending_jobs: int|null, oldest_pending_job_age_seconds: int|null},
-     *     scheduler: array{status: string, last_heartbeat_at: string|null},
-     *     queue_worker: array{status: string, last_heartbeat_at: string|null, queues: list<array>},
-     *     pending_jobs: int|null,
-     *     oldest_pending_job_age_seconds: int|null,
-     *     message: string
-     * }
+     * The keys status, queue, scheduler, queue_worker, pending_jobs, oldest_pending_job_age_seconds and
+     * message keep their v1.9 meaning. The per-queue details are available under "queues".
+     *
+     * @return array<string, mixed>
      */
     public function inspect(): array
     {
-        $queueMetrics = $this->getQueueMetrics();
-        $pendingJobs = $queueMetrics['pending_jobs'];
-        $oldestPendingJobAgeSeconds = $queueMetrics['oldest_pending_job_age_seconds'];
-
-        $stuckThresholdSeconds = (int) config('task-orchestrator.health.queue_stuck_threshold_seconds', 300);
+        // Cache timestamps have second precision. Compare at that precision, including the boundary.
+        $now = CarbonImmutable::now()->startOfSecond();
         $lastHeartbeatAt = $this->getSchedulerHeartbeat();
-        $heartbeatMaxAgeSeconds = (int) config('task-orchestrator.health.scheduler_heartbeat_max_age_seconds', 180);
-        $queueWorkers = $this->inspectQueueWorkers();
-        $now = CarbonImmutable::now();
-
-        $queueStatus = $this->stateCalculator->queueStatus(
-            $pendingJobs ?? 0,
-            $oldestPendingJobAgeSeconds,
-            $stuckThresholdSeconds
-        );
-
         $schedulerStatus = $this->stateCalculator->schedulerStatus(
             $lastHeartbeatAt,
             $now,
-            $heartbeatMaxAgeSeconds
+            (int) config('task-orchestrator.health.scheduler_heartbeat_max_age_seconds', 180)
         );
 
-        $queueWorkerStatus = $queueWorkers['status'];
-        $pendingJobsForAggregation = $pendingJobs ?? 0;
-        $overallStatus = $this->stateCalculator->overallStatus(
-            $queueStatus,
-            $schedulerStatus,
-            $queueWorkerStatus,
-            $pendingJobsForAggregation,
+        $queues = array_map(
+            fn (QueueSnapshot $snapshot): array => $this->queueEvaluator->evaluate($snapshot, $now),
+            $this->snapshots($now)
         );
-        $message = $this->stateCalculator->message(
-            $queueStatus,
-            $schedulerStatus,
-            $queueWorkerStatus,
-            $pendingJobsForAggregation,
-        );
+        $totals = $this->totals($queues);
 
         return [
-            'status' => $overallStatus,
-            'queue' => [
-                'status' => $queueStatus,
-                'pending_jobs' => $pendingJobs,
-                'oldest_pending_job_age_seconds' => $oldestPendingJobAgeSeconds,
-            ],
+            self::STATUS => $this->stateCalculator->overallFromQueues($schedulerStatus, $queues),
+            self::QUEUE => [self::STATUS => $this->stateCalculator->queueStatusFromQueues($queues)] + $totals,
             'scheduler' => [
-                'status' => $schedulerStatus,
-                'last_heartbeat_at' => $lastHeartbeatAt?->toIso8601String(),
+                self::STATUS => $schedulerStatus,
+                self::LAST_HEARTBEAT_AT => $lastHeartbeatAt?->toIso8601String(),
             ],
-            'queue_worker' => $queueWorkers,
+            'queue_worker' => $this->workerSummary($queues),
+            'queues' => $queues,
             // Keep top-level metrics for backward compatibility in the dashboard payload.
-            'pending_jobs' => $pendingJobs,
-            'oldest_pending_job_age_seconds' => $oldestPendingJobAgeSeconds,
-            'message' => $message,
+            ...$totals,
+            'message' => $this->stateCalculator->messageFromQueues($schedulerStatus, $queues),
         ];
     }
 
     /**
+     * Uses one grouped query per queue table, one task run query and two cache reads for all queues.
+     *
+     * @return list<QueueSnapshot>
+     */
+    private function snapshots(CarbonImmutable $now): array
+    {
+        $monitored = WorkerQueue::forTasks($this->tasks->all());
+        $monitoredKeys = array_flip(array_map(fn (WorkerQueue $queue): string => $queue->heartbeatKey(), $monitored));
+        $entries = $this->backlogInspector->inspect($monitored);
+        $queues = array_column(array_values($entries), 0);
+        $heartbeats = Cache::many(array_keys($entries));
+        $occupancy = $this->occupancy->many($queues, $now);
+        $runs = $this->activeRunsByQueue();
+
+        $snapshots = [];
+        foreach ($entries as $key => [$queue, $backlog]) {
+            $isMonitored = isset($monitoredKeys[$key]);
+            $snapshots[] = new QueueSnapshot(
+                queue: $queue,
+                monitored: $isMonitored,
+                heartbeatAt: $isMonitored ? QueueWorkerHealth::parseHeartbeat($heartbeats[$key] ?? null) : null,
+                runs: $runs[$key] ?? [],
+                occupancy: $occupancy[$key] ?? null,
+                backlog: $backlog,
+            );
+        }
+
+        return $snapshots;
+    }
+
+    /**
+     * @return array<string, list<TaskRunRecord>>
+     */
+    private function activeRunsByQueue(): array
+    {
+        $byQueue = [];
+        $runs = TaskRunRecord::query()
+            ->whereIn(self::STATUS, [TaskRunStatus::Running->value, TaskRunStatus::Queued->value])
+            ->whereNotNull(self::QUEUE)
+            ->get();
+
+        foreach ($runs as $run) {
+            $byQueue[(new WorkerQueue($run->queue, $run->queue_connection))->heartbeatKey()][] = $run;
+        }
+
+        return $byQueue;
+    }
+
+    /**
+     * @param  list<array<string, mixed>>  $queues
      * @return array{pending_jobs: int|null, oldest_pending_job_age_seconds: int|null}
      */
-    private function getQueueMetrics(): array
+    private function totals(array $queues): array
     {
-        try {
-            $pendingJobs = (int) DB::table('jobs')
-                ->whereNull('reserved_at')
-                ->count();
+        $measured = array_filter($queues, fn (array $queue): bool => $queue[self::PENDING_JOBS] !== null);
+        $ages = array_filter(array_column($measured, self::OLDEST_AGE), is_int(...));
 
-            if ($pendingJobs === 0) {
-                return [
-                    'pending_jobs' => 0,
-                    'oldest_pending_job_age_seconds' => null,
+        return [
+            self::PENDING_JOBS => $measured === [] ? null : array_sum(array_column($measured, self::PENDING_JOBS)),
+            self::OLDEST_AGE => $ages === [] ? null : max($ages),
+        ];
+    }
+
+    /**
+     * The v1.9 worker summary of the queues used by registered tasks.
+     *
+     * @param  list<array<string, mixed>>  $queues
+     * @return array{status: string, last_heartbeat_at: string|null, queues: list<array<string, mixed>>}
+     */
+    private function workerSummary(array $queues): array
+    {
+        $workers = [];
+        foreach ($queues as $queue) {
+            if ($queue['monitored']) {
+                $workers[] = [
+                    self::QUEUE => $queue[self::QUEUE],
+                    'connection' => $queue['connection'],
+                    self::STATUS => $queue['worker_status'],
+                    self::LAST_HEARTBEAT_AT => $queue[self::LAST_HEARTBEAT_AT],
+                    'age_seconds' => $queue['heartbeat_age_seconds'],
+                    'max_age_seconds' => $queue['heartbeat_max_age_seconds'],
                 ];
             }
-
-            $oldestPendingTimestamp = DB::table('jobs')
-                ->whereNull('reserved_at')
-                ->min('available_at');
-
-            if (! is_numeric($oldestPendingTimestamp)) {
-                return [
-                    'pending_jobs' => $pendingJobs,
-                    'oldest_pending_job_age_seconds' => null,
-                ];
-            }
-
-            return [
-                'pending_jobs' => $pendingJobs,
-                'oldest_pending_job_age_seconds' => max(0, now()->timestamp - (int) $oldestPendingTimestamp),
-            ];
-        } catch (Throwable) {
-            return [
-                'pending_jobs' => null,
-                'oldest_pending_job_age_seconds' => null,
-            ];
         }
+
+        $oldest = collect($workers)->sortByDesc(fn (array $worker): int => $worker['age_seconds'] ?? PHP_INT_MAX)->first();
+
+        return [
+            self::STATUS => in_array(QueueHealthEvaluator::DOWN, array_column($workers, self::STATUS), true)
+                ? QueueHealthEvaluator::DOWN
+                : 'running',
+            self::LAST_HEARTBEAT_AT => $oldest[self::LAST_HEARTBEAT_AT] ?? null,
+            'queues' => $workers,
+        ];
     }
 
     private function getSchedulerHeartbeat(): ?CarbonImmutable
@@ -142,19 +181,5 @@ final class SystemHealthInspector
         } catch (Throwable) {
             return null;
         }
-    }
-
-    private function inspectQueueWorkers(): array
-    {
-        $queues = collect(WorkerQueue::forTasks($this->tasks->all()))
-            ->map($this->workerHealth->inspect(...));
-
-        $oldest = $queues->sortByDesc(fn (array $queue): int => $queue['age_seconds'] ?? PHP_INT_MAX)->first();
-
-        return [
-            'status' => $queues->contains('status', 'down') ? 'down' : 'running',
-            'last_heartbeat_at' => $oldest['last_heartbeat_at'],
-            'queues' => $queues->all(),
-        ];
     }
 }

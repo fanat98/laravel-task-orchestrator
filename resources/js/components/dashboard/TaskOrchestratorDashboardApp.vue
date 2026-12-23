@@ -94,8 +94,9 @@
                     QUEUE WORKER
                 </div>
                 <div class="health-metric-value">{{ capitalize(health.queue_worker?.status) || '—' }}</div>
+                <div class="health-metric-caption">{{ workerCaption }}</div>
                 <div class="health-metric-bar">
-                    <div :class="['health-metric-bar-fill', `bar-fill--${health.queue_worker?.status ?? 'inactive'}`]"></div>
+                    <div :class="['health-metric-bar-fill', health.queue_worker?.status === 'running' ? 'bar-fill--active' : 'bar-fill--inactive']"></div>
                 </div>
             </div>
 
@@ -106,8 +107,8 @@
                     </svg>
                     PENDING JOBS
                 </div>
-                <div class="health-metric-value">{{ health.queue?.pending_jobs ?? health.pending_jobs ?? 0 }}</div>
-                <div class="health-metric-caption">Within latency targets</div>
+                <div class="health-metric-value">{{ pendingJobs ?? '—' }}</div>
+                <div class="health-metric-caption">{{ pendingCaption }}</div>
             </div>
 
             <div class="health-metric-card">
@@ -118,9 +119,79 @@
                     OLDEST JOB AGE
                 </div>
                 <div class="health-metric-value">{{ formatAge(health.queue?.oldest_pending_job_age_seconds ?? health.oldest_pending_job_age_seconds) }}</div>
-                <div class="health-metric-caption">Nominal threshold</div>
+                <div :class="['health-metric-caption', `health-metric-caption--${oldestCaption.tone}`]">{{ oldestCaption.text }}</div>
             </div>
         </div>
+
+        <!-- ── Queues ─────────────────────────────────────────────────────── -->
+        <section v-if="queues.length > 0" class="queues-panel" aria-label="Queues">
+            <div class="runs-panel-header">
+                <div class="runs-panel-title">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/>
+                    </svg>
+                    Queues
+                </div>
+                <div class="queues-summary">{{ queueSummary }}</div>
+            </div>
+
+            <div class="queues-grid">
+                <article v-for="queue in queues" :key="queue.key" :class="['queue-card', `queue-card--${queueTone(queue)}`]">
+                    <header class="queue-card-head">
+                        <div class="queue-card-title">
+                            <span class="queue-card-name">{{ queue.queue }}</span>
+                            <span class="queue-card-connection" title="Queue connection">{{ queue.connection_name }}</span>
+                        </div>
+                        <span :class="['queue-state', `queue-state--${queueTone(queue)}`]">{{ capitalize(queue.state) }}</span>
+                    </header>
+
+                    <p class="queue-card-reason">{{ queue.reason }}</p>
+
+                    <div v-if="queue.current_task" class="queue-task">
+                        <div class="queue-task-head">
+                            <a :href="buildRunUrl(queue.current_task.id)" class="queue-task-name">{{ queue.current_task.label }}</a>
+                            <span class="queue-task-runtime">{{ taskRuntimeLabel(queue.current_task) }}</span>
+                        </div>
+                        <div class="queue-task-bar">
+                            <div
+                                :class="['queue-task-bar-fill', { 'queue-task-bar-fill--overdue': queue.current_task.overdue }]"
+                                :style="{ width: `${taskProgress(queue.current_task)}%` }"
+                            ></div>
+                        </div>
+                        <div class="queue-task-meta">{{ taskRemainingLabel(queue.current_task) }}</div>
+                    </div>
+
+                    <dl class="queue-metrics">
+                        <div class="queue-metric">
+                            <dt>Worker</dt>
+                            <dd>{{ workerLabel(queue) }}</dd>
+                        </div>
+                        <div class="queue-metric">
+                            <dt>Running tasks</dt>
+                            <dd>{{ queue.running_tasks }}</dd>
+                        </div>
+                        <div class="queue-metric">
+                            <dt>Pending jobs</dt>
+                            <dd>{{ queue.pending_jobs ?? '—' }}</dd>
+                        </div>
+                        <div class="queue-metric">
+                            <dt>Oldest pending</dt>
+                            <dd>{{ formatDuration(queue.oldest_pending_job_age_seconds) }}</dd>
+                        </div>
+                        <div class="queue-metric">
+                            <dt>Last heartbeat</dt>
+                            <dd>{{ heartbeatLabel(queue) }}</dd>
+                        </div>
+                        <div class="queue-metric">
+                            <dt>Queued tasks</dt>
+                            <dd>{{ queue.queued_tasks }}</dd>
+                        </div>
+                    </dl>
+
+                    <div v-if="queueDetails(queue)" class="queue-card-foot">{{ queueDetails(queue) }}</div>
+                </article>
+            </div>
+        </section>
 
         <!-- ── Task Groups ────────────────────────────────────────────────── -->
         <div v-if="taskGroups.length > 0" class="groups-grid">
@@ -430,7 +501,7 @@
 </template>
 
 <script setup>
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
 const props = defineProps({
     dashboardApiUrl: { type: String, required: true },
@@ -452,6 +523,43 @@ const health = ref({ ...props.initialHealth })
 const latestRuns = ref([...props.initialLatestRuns])
 const latestFailedRuns = ref([...props.initialLatestFailedRuns])
 const taskGroups = ref([...props.initialTaskGroups])
+
+const queues = computed(() => health.value.queues ?? [])
+const pendingJobs = computed(() => health.value.queue?.pending_jobs ?? health.value.pending_jobs ?? null)
+
+const workerCaption = computed(() => {
+    const monitored = queues.value.filter((queue) => queue.monitored)
+    const down = monitored.filter((queue) => queue.worker_status === 'down').map((queue) => queue.label)
+    if (down.length > 0) return `No heartbeat: ${down.join(', ')}`
+    const noun = monitored.length === 1 ? 'queue' : 'queues'
+    return `${monitored.length} monitored ${noun}`
+})
+
+const pendingCaption = computed(() => {
+    if (pendingJobs.value === null) return 'Not measurable for this queue driver'
+    if (pendingJobs.value === 0) return 'No jobs waiting'
+    const waitingIn = queues.value.filter((queue) => queue.pending_jobs > 0).map((queue) => queue.label)
+    return `Waiting in ${waitingIn.join(', ')}`
+})
+
+const oldestCaption = computed(() => {
+    const age = health.value.queue?.oldest_pending_job_age_seconds ?? health.value.oldest_pending_job_age_seconds
+    const threshold = queues.value[0]?.stuck_threshold_seconds
+    if (age === null || age === undefined || !threshold) return { text: 'No jobs waiting', tone: 'neutral' }
+    const limit = formatDuration(threshold)
+    if (age < threshold) return { text: `Below the ${limit} threshold`, tone: 'neutral' }
+    const unexplained = queues.value.some((queue) => queue.state === 'backlog' || queue.severity === 'critical')
+    if (unexplained) return { text: `Above the ${limit} threshold`, tone: 'warning' }
+    return { text: `Above ${limit}, expected while a worker is busy`, tone: 'busy' }
+})
+
+const queueSummary = computed(() => {
+    const counts = {}
+    for (const queue of queues.value) {
+        counts[queue.state] = (counts[queue.state] ?? 0) + 1
+    }
+    return Object.entries(counts).map(([state, count]) => `${count} ${state}`).join(' · ')
+})
 
 let poller = null
 
@@ -499,6 +607,56 @@ function taskStatusLabel(task) {
     if (task.is_running) return 'Active'
     if (!task.last_status) return '—'
     return capitalize(task.last_status)
+}
+
+function queueTone(queue) {
+    if (queue.severity === 'critical' || queue.severity === 'warning') return queue.severity
+    return queue.state === 'busy' ? 'busy' : 'healthy'
+}
+
+function workerLabel(queue) {
+    if (!queue.monitored) return 'Not monitored'
+    return capitalize(queue.worker_status) || '—'
+}
+
+function heartbeatLabel(queue) {
+    if (queue.heartbeat_age_seconds === null || queue.heartbeat_age_seconds === undefined) return '—'
+    const age = formatDuration(queue.heartbeat_age_seconds)
+    return `${age} ago`
+}
+
+function queueDetails(queue) {
+    const details = []
+    if (queue.monitored) details.push(`Heartbeat limit ${formatDuration(queue.heartbeat_max_age_seconds)}`)
+    if (queue.reserved_jobs > 0) details.push(`${queue.reserved_jobs} reserved`)
+    if (queue.delayed_jobs > 0) details.push(`${queue.delayed_jobs} delayed`)
+    if (queue.heartbeat_jobs > 0) {
+        const probes = queue.heartbeat_jobs === 1 ? 'heartbeat probe' : 'heartbeat probes'
+        details.push(`${queue.heartbeat_jobs} ${probes} waiting`)
+    }
+    return details.join(' · ')
+}
+
+function taskProgress(task) {
+    if (!task.timeout_seconds || task.runtime_seconds === null) return 0
+    return Math.min(100, Math.round((task.runtime_seconds / task.timeout_seconds) * 100))
+}
+
+function taskRuntimeLabel(task) {
+    const runtime = formatDuration(task.runtime_seconds)
+    if (!task.timeout_seconds) return runtime
+    const timeout = formatDuration(task.timeout_seconds)
+    return `${runtime} / ${timeout}`
+}
+
+function taskRemainingLabel(task) {
+    if (task.overdue) {
+        const exceededBy = formatDuration(Math.max(0, task.runtime_seconds - task.timeout_seconds))
+        return `Timeout exceeded by ${exceededBy}`
+    }
+    if (task.remaining_seconds === null || task.remaining_seconds === undefined) return 'No timeout recorded'
+    const remaining = formatDuration(task.remaining_seconds)
+    return `${remaining} left before timeout`
 }
 
 function parseFailureCode(message) {

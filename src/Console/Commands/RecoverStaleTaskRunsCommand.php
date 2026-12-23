@@ -4,12 +4,15 @@ declare(strict_types=1);
 
 namespace Malsa\TaskOrchestrator\Console\Commands;
 
+use Carbon\CarbonImmutable;
 use DateTimeInterface;
 use Illuminate\Console\Command;
 use Illuminate\Support\Carbon;
 use Malsa\TaskOrchestrator\Domain\Enums\TaskRunStatus;
 use Malsa\TaskOrchestrator\Models\TaskRunRecord;
+use Malsa\TaskOrchestrator\Support\QueueOccupancy;
 use Malsa\TaskOrchestrator\Support\TaskOrchestratorManager;
+use Malsa\TaskOrchestrator\Support\WorkerQueue;
 
 final class RecoverStaleTaskRunsCommand extends Command
 {
@@ -19,6 +22,7 @@ final class RecoverStaleTaskRunsCommand extends Command
 
     public function __construct(
         private readonly TaskOrchestratorManager $tasks,
+        private readonly QueueOccupancy $occupancy,
     ) {
         parent::__construct();
     }
@@ -87,9 +91,15 @@ final class RecoverStaleTaskRunsCommand extends Command
 
     private function waitingForWorker(TaskRunRecord $run, DateTimeInterface $now): bool
     {
-        return $run->status === TaskRunStatus::Queued->value
-            && $run->queue !== null
-            && TaskRunRecord::hasRunningTask($run->queue, $run->queue_connection, $now);
+        if ($run->status !== TaskRunStatus::Queued->value || $run->queue === null) {
+            return false;
+        }
+
+        $queue = new WorkerQueue($run->queue, $run->queue_connection);
+
+        // The worker may also be busy with a long job from another queue it serves (mixed worker).
+        return TaskRunRecord::hasRunningTask($run->queue, $run->queue_connection, $now)
+            || $this->occupancy->current($queue, CarbonImmutable::instance($now)) !== null;
     }
 
     private function resolveTimeoutSeconds(TaskRunRecord $run, mixed $globalOverrideMinutes, int $defaultMinutes): int

@@ -35,7 +35,7 @@ Use this package when your Laravel application has Artisan commands that:
 - Queue connection and queue name per task
 - Real-time run status, logs and progress display
 - Failed run overview and retry support
-- Queue, scheduler and queue worker health checks
+- Queue, scheduler and per-queue worker health checks that tell busy workers from stuck queues
 - Stale queued/running run recovery
 - Per-task timeout configuration
 - Failure and recovery email notifications
@@ -316,9 +316,13 @@ If tasks use a custom queue such as `imports`, make sure a worker listens to it:
 php artisan queue:work --queue=imports,default
 ```
 
-The package registers scheduler and queue heartbeats and stale run recovery as in-process scheduler callbacks. No shell is required. A shared cache must be reachable from the scheduler, workers and dashboard.
+The package registers scheduler and queue heartbeats and stale run recovery as in-process scheduler callbacks. No shell is required. A shared cache must be reachable from the scheduler, workers and dashboard. Workers also register a lightweight queue event listener that records long-running jobs for health monitoring.
+
+A worker runs one job at a time. With `--queue=imports,default`, a 90-minute import delays `default` as well; prefer separate workers for long imports. For Kubernetes, multiple workers and mixed workers see [operations](docs/operations.md#kubernetes-and-multiple-workers).
 
 **Upgrading from 1.8.x:** Run `php artisan migrate` before switching application code, then restart workers before switching the scheduler. Allow a heartbeat cycle on every queue before the next critical cron time. See [deployment and rollback](docs/operations.md#deploying-queue-specific-heartbeats).
+
+**Upgrading to 1.10:** No migration is needed. Restart workers after deploying. See [upgrading to 1.10](docs/operations.md#upgrading-to-110).
 
 ## Dashboard
 
@@ -328,7 +332,7 @@ After installation, open:
 /task-orchestrator
 ```
 
-The dashboard shows task groups, task status, recent runs, failed runs, pipeline execution, health status and links to run details. The route is protected by the configured middleware and the package authorization middleware.
+The dashboard shows task groups, task status, recent runs, failed runs, pipeline execution, health status and links to run details. A card per queue and connection shows the worker, queue state, running and pending work, the current task with its runtime and timeout, and the reason for the state. The route is protected by the configured middleware and the package authorization middleware.
 
 ## Dependencies And Pipelines
 
@@ -371,13 +375,19 @@ The package schedules stale run recovery automatically. You can still run the co
 
 ## Health Monitoring
 
-The dashboard reports:
+The dashboard evaluates each queue and connection separately:
 
-- queue state: `healthy`, `busy` or `stuck`
-- scheduler state: `running` or `down`
-- queue worker state: `running` or `down`
+| State | Meaning |
+| --- | --- |
+| `healthy` | The worker answers heartbeat probes and nothing is waiting. |
+| `busy` | The worker is working: a task runs within its timeout, or jobs wait for less than the threshold. Overall status stays healthy. |
+| `backlog` | The worker answers probes, but jobs wait longer than `queue_stuck_threshold_seconds` (warning). |
+| `stuck` | A running task exceeded its timeout (critical if the worker no longer answers). |
+| `down` | No fresh heartbeat and nothing explains it (critical if jobs are waiting, otherwise warning). |
 
-Queue health measures backlog separately from worker health. The scheduler sends one heartbeat job per queue and connection every minute. Task jobs also refresh their queue's heartbeat at start and finish. The scheduler and dashboard consider a queue healthy if its heartbeat is fresh **or** a task on that queue is running with `timeout_at` still in the future.
+The overall status is the worst queue or scheduler severity. Internal heartbeat probes, delayed and reserved jobs are not counted as pending jobs. The scheduler state is `running` or `down`. See [queue health states](docs/operations.md#queue-health-states).
+
+The scheduler checks every queue and connection once per minute and dispatches a heartbeat probe only if none is outstanding, so probes do not pile up behind a long import or a stopped worker. Task jobs also refresh their queue's heartbeat at start and finish. The scheduler and dashboard consider a queue's worker active if its heartbeat is fresh, a task on that queue is running with `timeout_at` still in the future, or a worker serving that queue runs a job with an explicit `timeout` longer than the heartbeat limit.
 
 Set `health.queue_worker.heartbeat_max_age_seconds` to **at least 3 times the heartbeat interval** (180 seconds for a 60-second interval). Use **300 seconds** (the default) for frequent worker restarts or a busy `default` queue. A 60-second limit can skip a daily task if the next scheduler pod starts just one second later. Check published config files: explicit values still override the package default.
 

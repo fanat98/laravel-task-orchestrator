@@ -16,7 +16,7 @@ class HealthStateCalculatorTest extends TestCase
     {
         parent::setUp();
 
-        $this->calculator = new HealthStateCalculator();
+        $this->calculator = new HealthStateCalculator;
     }
 
     // --- queueStatus() tests ---
@@ -308,5 +308,49 @@ class HealthStateCalculatorTest extends TestCase
         );
 
         $this->assertSame('Queue and scheduler look healthy.', $result);
+    }
+
+    // --- per-queue aggregation ---
+
+    public function test_a_busy_queue_keeps_the_overall_status_healthy(): void
+    {
+        $queues = [$this->queue('default', 'healthy', 'healthy'), $this->queue('imports', 'busy', 'healthy')];
+
+        $this->assertSame('healthy', $this->calculator->overallFromQueues('running', $queues));
+        $this->assertSame('busy', $this->calculator->queueStatusFromQueues($queues));
+        $this->assertSame('Queue imports: reason imports', $this->calculator->messageFromQueues('running', $queues));
+    }
+
+    public function test_the_most_severe_queue_decides_the_overall_status_and_message(): void
+    {
+        $queues = [
+            $this->queue('default', 'backlog', 'warning'),
+            $this->queue('imports', 'down', 'critical'),
+            $this->queue('reports', 'busy', 'healthy'),
+        ];
+
+        $this->assertSame('critical', $this->calculator->overallFromQueues('running', $queues));
+        $this->assertSame('stuck', $this->calculator->queueStatusFromQueues($queues));
+        $this->assertSame('Queue imports: reason imports (+2 more)', $this->calculator->messageFromQueues('running', $queues));
+        $this->assertSame('warning', $this->calculator->overallFromQueues('running', [$queues[0]]));
+        $this->assertSame('busy', $this->calculator->queueStatusFromQueues([$queues[0]]));
+    }
+
+    public function test_healthy_queues_and_a_stopped_scheduler(): void
+    {
+        $queues = [$this->queue('default', 'healthy', 'healthy')];
+
+        $this->assertSame('healthy', $this->calculator->queueStatusFromQueues($queues));
+        $this->assertSame('Queue and scheduler look healthy.', $this->calculator->messageFromQueues('running', $queues));
+        $this->assertSame('critical', $this->calculator->overallFromQueues('down', $queues));
+        $this->assertSame('Scheduler heartbeat is stale or missing.', $this->calculator->messageFromQueues('down', $queues));
+    }
+
+    /**
+     * @return array{label: string, state: string, severity: string, reason: string}
+     */
+    private function queue(string $label, string $state, string $severity): array
+    {
+        return ['label' => $label, 'state' => $state, 'severity' => $severity, 'reason' => 'reason '.$label];
     }
 }

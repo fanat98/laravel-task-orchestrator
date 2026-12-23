@@ -46,11 +46,29 @@ final readonly class WorkerQueue
 
     public function heartbeatKey(): string
     {
+        return $this->cacheKey(self::HEARTBEAT_KEY);
+    }
+
+    public function cacheKey(string $prefix): string
+    {
         if ($this->connection === null) {
-            return self::HEARTBEAT_KEY.'.'.$this->name;
+            return $prefix.'.'.$this->name;
         }
 
-        return self::HEARTBEAT_KEY.':'.rawurlencode($this->connection).':'.$this->name;
+        return $prefix.':'.rawurlencode($this->connection).':'.$this->name;
+    }
+
+    /**
+     * The configured queue connection name, also when the default connection is used implicitly.
+     */
+    public function connectionName(): string
+    {
+        return (string) ($this->connection ?? config('queue.default'));
+    }
+
+    public function label(): string
+    {
+        return $this->connection === null ? $this->name : sprintf('%s (%s)', $this->name, $this->connection);
     }
 
     public function recordHeartbeat(): void

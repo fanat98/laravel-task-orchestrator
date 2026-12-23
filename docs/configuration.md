@@ -157,11 +157,19 @@ Notification emails include links to run detail pages and do not include raw fai
 
 ### health.queue_stuck_threshold_seconds
 
-Threshold (in seconds) used to classify queue state as `stuck`.
+Waiting time in seconds after which a job that nobody picks up counts as a problem. It applies per queue and connection, to the oldest **available** job only: heartbeat probes, delayed jobs (`available_at` in the future) and reserved jobs are excluded.
 
 ```php
 300
 ```
+
+Exceeding the threshold does not automatically mean `critical`:
+
+* a running task within its `timeout_at` (or a long job reported by the worker) explains waiting jobs: the queue is `busy`
+* a fresh worker heartbeat with an old backlog means the worker is alive but not keeping up or jobs are blocked: `backlog` (warning)
+* a stale heartbeat without such an explanation means no worker processes the queue: `down` (critical)
+
+See [queue health states](operations.md#queue-health-states).
 
 ---
 
@@ -177,10 +185,10 @@ Allow **at least 3 times the heartbeat interval** (180 seconds at one tick per m
 
 Queue worker heartbeat is updated by:
 
-* a scheduled `QueueHeartbeatJob` for each distinct queue and connection
+* a `QueueHeartbeatJob` probe for each distinct queue and connection. The scheduler dispatches a new probe only when none is outstanding, so at most one probe waits per queue and connection.
 * `ExecuteTaskRunJob` at the start and end of execution
 
-A running task on the same queue and connection with `timeout_at > now()` also counts as evidence of a busy worker. A queued task alone never qualifies. See [operations](operations.md#queue-and-scheduler-health).
+A running task on the same queue and connection with `timeout_at > now()` also counts as evidence of a busy worker. A queued task alone never qualifies. Workers also report jobs whose explicit `timeout` exceeds this value for every queue they serve, which covers mixed workers such as `--queue=imports,default`. See [operations](operations.md#queue-and-scheduler-health).
 
 ---
 

@@ -3,6 +3,28 @@
 All notable changes to this project will be documented in this file.
 
 ---
+## [1.10.0] - 2026-12-23
+
+### Added
+- Per-queue health evaluation with the states `healthy`, `busy`, `backlog`, `stuck` and `down`, each with a severity and a human-readable reason. The overall status and headline are derived from the most severe queue and the scheduler.
+- Dashboard: a card per queue and connection with worker status, last heartbeat, running and pending work, the current task with runtime, timeout and remaining time, and the reason for its state. Health captions now reflect the actual state.
+- `health.queues` in the dashboard API with the per-queue details. All existing keys are unchanged.
+- Workers record jobs whose explicit `timeout` exceeds the heartbeat limit for every queue they serve, so mixed workers (`--queue=imports,default`) are shown as busy instead of down. Stale run recovery and scheduled starts take these records into account.
+- Queues with jobs but no registered task are listed as unmonitored queues; they are rated by their backlog only (warning at most).
+
+### Fixed
+- Heartbeat probes no longer accumulate behind long-running tasks or stopped workers. The scheduler dispatches a probe only when none is outstanding for the queue and connection, and recovers lost probes and leftover uniqueness locks.
+- Pending job metrics no longer include heartbeat probes, delayed jobs or reserved jobs, and are measured per queue and connection instead of across the whole default `jobs` table.
+- A long-running task with a waiting second task on the same queue no longer turns the queue `stuck` and the overall status `critical`. A busy queue keeps the overall status `healthy`.
+- An old backlog is reported as `backlog` even while the worker answers heartbeat probes, and a running task past its `timeout_at` is reported as `stuck`.
+- The queue worker progress bar on the dashboard now uses the correct colour for running workers.
+
+### Upgrade
+- No migration is required. Deploy to the scheduler, workers and dashboard and restart the workers so they register the new queue event listener.
+- Probes queued by older releases drain when a worker processes them; they are not counted as pending jobs.
+- Give long-running jobs outside the orchestrator an explicit `$timeout` so that mixed workers report them. See [operations](docs/operations.md#long-running-tasks-and-jobs).
+
+---
 ## [1.9.0] - 2026-12-19
 
 ### Added

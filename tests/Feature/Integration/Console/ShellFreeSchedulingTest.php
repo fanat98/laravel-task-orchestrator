@@ -15,6 +15,7 @@ use Illuminate\Support\Facades\Queue;
 use Malsa\TaskOrchestrator\Domain\Enums\TaskRunStatus;
 use Malsa\TaskOrchestrator\Domain\TaskDefinition;
 use Malsa\TaskOrchestrator\Jobs\ExecuteTaskRunJob;
+use Malsa\TaskOrchestrator\Jobs\QueueHeartbeatJob;
 use Malsa\TaskOrchestrator\Models\TaskRunRecord;
 use Malsa\TaskOrchestrator\Registry\InMemoryTaskRegistry;
 use Malsa\TaskOrchestrator\Support\DiscoveredScheduleRegistrar;
@@ -111,16 +112,24 @@ class ShellFreeSchedulingTest extends TestCase
 
         $recover = $events->get('task-orchestrator:recover-stale-runs');
         $heartbeat = $events->get('task-orchestrator:record-scheduler-heartbeat');
+        $probe = $events->get('task_orchestrator.queue_worker_heartbeat.default');
 
         $this->assertInstanceOf(CallbackEvent::class, $recover);
         $this->assertInstanceOf(CallbackEvent::class, $heartbeat);
+        $this->assertInstanceOf(CallbackEvent::class, $probe);
         $this->assertTrue($recover->withoutOverlapping);
         $this->assertSame('*/10 * * * *', $recover->expression);
         $this->assertSame('* * * * *', $heartbeat->expression);
+        $this->assertSame('* * * * *', $probe->expression);
 
         foreach ($events as $event) {
             $this->assertNull($event->command, sprintf('Event [%s] must not use a shell command.', $event->description));
         }
+
+        // The probe dispatcher runs in the scheduler process and receives its dependencies from the container.
+        Queue::fake();
+        $this->artisan('schedule:run')->assertSuccessful();
+        Queue::assertPushedOn('default', QueueHeartbeatJob::class);
     }
 
     public function test_non_zero_exit_code_marks_scheduled_event_as_failed(): void
